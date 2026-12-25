@@ -149,4 +149,97 @@ class WebArticleParserTest {
             assertTrue("Expected TOC entries mapped", result.blockPageMap.isNotEmpty())
         }
     }
+
+    @Test(timeout = 10_000)
+    fun testWebArticleTypesettingNeverHangsOnHostileHtml(): Unit = runBlocking {
+        val longUrl = "https://example.com/" + "a".repeat(260)
+        val tallCell = (1..80).joinToString(" ") { "Line$it content text" }
+        val article = WebArticle(
+            url = "https://www.zhihu.com/question/123/answer/456",
+            title = "Hostile Web Article Test",
+            contentHtml = """
+                <div id="readability-page-1">
+                    <p>Consecutive punct: 。。。。。。。。。。，，，，，）））））““““《《《《</p>
+                    <p>Space before forbidden: word   ）  word   。  word   ，  </p>
+                    <p>Long URL: $longUrl</p>
+                    <p>NBSP${"\u00A0".repeat(10)}ZWSP${"\u200B".repeat(5)}text</p>
+                    <pre><code>┌──────────────┬──────────────┐
+│ Very long cell content without spaces ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890 │ More text here │
+└──────────────┴──────────────┘</code></pre>
+                    <table>
+                        <thead><tr>${(1..8).joinToString("") { "<th>H$it</th>" }}</tr></thead>
+                        <tbody>
+                            <tr>${(1..8).joinToString("") { "<td>$tallCell</td>" }}</tr>
+                        </tbody>
+                    </table>
+                    <table>
+                        <tbody>
+                            <tr><td>SingleCol</td></tr>
+                            <tr><td>$tallCell</td></tr>
+                        </tbody>
+                    </table>
+                    <p>A</p>
+                </div>
+            """.trimIndent()
+        )
+        val doc = parser.parse(listOf(article))
+        PDDocument().use { pdDoc ->
+            val winFont = listOf(
+                "C:\\Windows\\Fonts\\simsun.ttc",
+                "C:\\Windows\\Fonts\\msyh.ttc",
+                "C:\\Windows\\Fonts\\NotoSerifSC-VF.ttf"
+            ).map { java.io.File(it) }.firstOrNull { it.exists() && it.canRead() }
+            val font = try {
+                if (winFont != null) {
+                    com.tom_roush.pdfbox.pdmodel.font.PDType0Font.load(pdDoc, winFont)
+                } else PDType1Font.HELVETICA
+            } catch (_: Throwable) {
+                PDType1Font.HELVETICA
+            }
+            val measurer = TextMeasurer(font, font)
+            val engine = TypesettingEngine(measurer, LineBreaker(measurer), Paginator())
+
+            for (tableMode in com.kindle.converter.data.TableDisplayMode.entries) {
+                for (align in com.kindle.converter.data.TextAlignment.entries) {
+                    val params = TypesettingParams(
+                        textAlignment = align,
+                        tableDisplayMode = tableMode,
+                        fontSize = 16f,
+                        firstLineIndent = 32f
+                    )
+                    val result = engine.typesetWithDetails(doc, params)
+                    assertTrue("Expected pages for $tableMode / $align", result.pages.isNotEmpty())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun testCollectImageUrlsStripsNoscriptSvgAndDeduplicates(): Unit = runBlocking {
+        val article = WebArticle(
+            url = "https://www.zhihu.com/question/1/answer/2",
+            title = "Dedup Test",
+            contentHtml = """
+                <div>
+                    <noscript><img src="https://picx.zhimg.com/dup.jpg"/></noscript>
+                    <img data-actualsrc="https://picx.zhimg.com/dup.jpg" src="data:image/svg+xml;utf8,<svg></svg>"/>
+                    <img src="https://picx.zhimg.com/dup.jpg"/>
+                    <img src="data:image/svg+xml;utf8,<svg></svg>"/>
+                    <script>var x = "<img src='https://evil.example/a.png'/>";</script>
+                    <img data-src="https://mmbiz.qpic.cn/second.png"/>
+                </div>
+            """.trimIndent()
+        )
+        val targets = parser.collectImageUrls(listOf(article))
+        assertEquals(2, targets.size)
+        assertEquals("https://picx.zhimg.com/dup.jpg", targets[0].first)
+        assertEquals("https://mmbiz.qpic.cn/second.png", targets[1].first)
+
+        val resolved = mutableListOf<String>()
+        parser.parse(listOf(article)) { url ->
+            resolved.add(url)
+            null
+        }
+        assertEquals(listOf("https://picx.zhimg.com/dup.jpg", "https://mmbiz.qpic.cn/second.png"), resolved)
+    }
 }

@@ -2,14 +2,24 @@ package com.kindle.converter.parser
 
 import android.graphics.BitmapFactory
 import com.kindle.converter.data.Block
-import java.net.HttpURLConnection
-import java.net.URL
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.net.URL
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 
 /**
  * 远程图片下载与图片元数据探测工具：
- * 1) 用于 md / html 中 <img src="http(s)://..."> 的远程图片下载；
+ * 1) 用于 md / html / 网页剪藏中 <img src="http(s)://..."> 的远程图片下载；
+ *    统一使用 OkHttp（支持硬超时 callTimeout、协程取消联动、3MB 流式上限与重定向）；
  * 2) 为 EPUB / DOCX 等本地归档解析器提供统一的图片格式识别与尺寸探测（decodeImageBlock）。
  */
 data class DownloadedImage(
@@ -21,21 +31,40 @@ data class DownloadedImage(
 
 object ImageDownloader {
 
-    /** 下载一张远程图片；非 2xx、超时、解码失败均返回 null */
-    suspend fun download(url: String, refererHint: String = ""): DownloadedImage? = withContext(Dispatchers.IO) {
+    /** 单图大小上限 3MB（防止超大流或慢速响应拖死导出流程） */
+    private const val MAX_IMAGE_SIZE = 3L * 1024 * 1024
+    private const val DEFAULT_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    private val client: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(12, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    /** 下载一张远程图片；非 2xx、超时、超限、取消或解码失败均返回 null */
+    suspend fun download(
+        url: String,
+        refererHint: String = "",
+        userAgent: String = ""
+    ): DownloadedImage? = withContext(Dispatchers.IO) {
         try {
             val cleanUrl = url.trim()
             if (cleanUrl.isBlank()) return@withContext null
 
-            // 1. 内联 Base64 图片 (data:image/...)
+            // 1. 内联 Base64 图片 (data:image/...)，跳过 SVG
             if (cleanUrl.startsWith("data:image/", ignoreCase = true)) {
+                if (cleanUrl.startsWith("data:image/svg", ignoreCase = true)) return@withContext null
                 val commaIdx = cleanUrl.indexOf(',')
                 if (commaIdx > 0) {
                     val base64Part = cleanUrl.substring(commaIdx + 1)
+                    if (base64Part.length > MAX_IMAGE_SIZE * 2) return@withContext null
                     val bytes = try {
                         android.util.Base64.decode(base64Part, android.util.Base64.DEFAULT)
                     } catch (_: Exception) { null }
-                    if (bytes != null && bytes.isNotEmpty()) {
+                    if (bytes != null && bytes.isNotEmpty() && bytes.size <= MAX_IMAGE_SIZE) {
                         val fmt = guessFormat(bytes, "")
                         val (w, h) = decodeDimensions(bytes) ?: return@withContext null
                         return@withContext DownloadedImage(
@@ -55,19 +84,6 @@ object ImageDownloader {
                 return@withContext null
             }
 
-            val conn = URL(targetUrl).openConnection() as HttpURLConnection
-            conn.connectTimeout = 15_000
-            conn.readTimeout = 30_000
-            conn.instanceFollowRedirects = true
-            conn.setRequestProperty(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            )
-            conn.setRequestProperty(
-                "Accept",
-                "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
-            )
-
             // 防盗链：针对微信公众平台、知乎、CSDN、微博等图片 CDN 补充来源 Referer
             val host = runCatching { URL(targetUrl).host.lowercase() }.getOrDefault("")
             val referer = when {
@@ -76,18 +92,19 @@ object ImageDownloader {
                 host.contains("csdnimg.cn") || host.contains("csdn.net") -> "https://blog.csdn.net/"
                 host.contains("sinaimg.cn") || host.contains("weibo.com") -> "https://weibo.com/"
                 refererHint.isNotBlank() -> refererHint
-                else -> "https://$host/"
+                host.isNotBlank() -> "https://$host/"
+                else -> ""
             }
-            conn.setRequestProperty("Referer", referer)
 
-            conn.connect()
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                conn.disconnect()
-                return@withContext null
+            val reqBuilder = Request.Builder()
+                .url(targetUrl)
+                .header("User-Agent", userAgent.ifBlank { DEFAULT_UA })
+                .header("Accept", "image/webp,image/apng,image/jpeg,image/png,image/*,*/*;q=0.8")
+            if (referer.isNotBlank()) {
+                reqBuilder.header("Referer", referer)
             }
-            val bytes = conn.inputStream.use { it.readBytes() }
-            conn.disconnect()
+
+            val bytes = executeCancellable(reqBuilder.build()) ?: return@withContext null
             if (bytes.isEmpty()) return@withContext null
 
             val fmt = guessFormat(bytes, targetUrl)
@@ -98,9 +115,54 @@ object ImageDownloader {
                 widthPx = w.coerceAtLeast(1),
                 heightPx = h.coerceAtLeast(1)
             )
-        } catch (e: Exception) {
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
             null
         }
+    }
+
+    /** 异步执行 OkHttp 请求并在协程取消时立即中断底层 Socket；流式读取并强制限制 MAX_IMAGE_SIZE */
+    private suspend fun executeCancellable(request: Request): ByteArray? =
+        suspendCancellableCoroutine { cont ->
+            val call = client.newCall(request)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resume(null)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = try {
+                        response.use { resp ->
+                            if (!resp.isSuccessful) return@use null
+                            val body = resp.body ?: return@use null
+                            val declaredLen = body.contentLength()
+                            if (declaredLen > MAX_IMAGE_SIZE) return@use null
+                            val contentType = body.contentType()?.toString()?.lowercase() ?: ""
+                            if (contentType.contains("svg") || contentType.contains("text/html")) return@use null
+                            readCapped(body.byteStream(), MAX_IMAGE_SIZE.toInt())
+                        }
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (cont.isActive) cont.resume(result)
+                }
+            })
+        }
+
+    private fun readCapped(input: java.io.InputStream, maxBytes: Int): ByteArray? {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) return null
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
     }
 
     /**

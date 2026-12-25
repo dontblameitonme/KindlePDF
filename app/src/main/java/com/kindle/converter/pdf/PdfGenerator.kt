@@ -312,12 +312,8 @@ class PdfGenerator(private val context: Context, private val fontManager: FontMa
         val h = options.outHeight
         val w = options.outWidth
         var inSampleSize = 1
-        if (h > maxDim || w > maxDim) {
-            val halfH = h / 2
-            val halfW = w / 2
-            while ((halfH / inSampleSize) >= maxDim && (halfW / inSampleSize) >= maxDim) {
-                inSampleSize *= 2
-            }
+        while ((h / inSampleSize) > maxDim || (w / inSampleSize) > maxDim) {
+            inSampleSize *= 2
         }
         return inSampleSize
     }

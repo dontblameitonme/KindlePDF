@@ -20,6 +20,23 @@ import org.jsoup.nodes.TextNode
  */
 class WebArticleParser {
 
+    /** 收集所有文章中待下载的唯一图片 URL（去除 script/style/noscript/iframe 残留），返回 (图片URL, 来源文章URL) 列表 */
+    fun collectImageUrls(articles: List<WebArticle>): List<Pair<String, String>> {
+        val seen = LinkedHashSet<String>()
+        val result = mutableListOf<Pair<String, String>>()
+        for (article in articles) {
+            val doc = Jsoup.parseBodyFragment(article.contentHtml, article.url)
+            doc.select("script, style, noscript, iframe").remove()
+            for (img in doc.select("img")) {
+                val src = extractImageUrl(img)
+                if (src.isNotBlank() && seen.add(src)) {
+                    result.add(src to article.url)
+                }
+            }
+        }
+        return result
+    }
+
     suspend fun parse(
         articles: List<WebArticle>,
         fallbackTitle: String = "未命名网页合集",
@@ -27,7 +44,14 @@ class WebArticleParser {
     ): Document {
         val blocks = mutableListOf<Block>()
         val toc = mutableListOf<TocEntry>()
-        val images = mutableMapOf<String, ByteArray>()
+        val imageCache = HashMap<String, DownloadedImage?>()
+
+        suspend fun resolveCached(url: String): DownloadedImage? {
+            if (imageCache.containsKey(url)) return imageCache[url]
+            val img = imageResolver(url)
+            imageCache[url] = img
+            return img
+        }
 
         for ((index, article) in articles.withIndex()) {
             if (index > 0) {
@@ -42,11 +66,12 @@ class WebArticleParser {
             val articleHeadingIndex = blocks.lastIndex
             toc.add(TocEntry(article.title.trim(), level = 1, blockIndex = articleHeadingIndex))
 
-            // 使用 Jsoup 解析文章主体 HTML
+            // 使用 Jsoup 解析文章主体 HTML，并移除脚本/样式/noscript/iframe 残留
             val doc = Jsoup.parseBodyFragment(article.contentHtml, article.url)
+            doc.select("script, style, noscript, iframe").remove()
             val body = doc.body()
 
-            parseElementChildren(body, article.url, blocks, toc, images, imageResolver)
+            parseElementChildren(body, article.url, blocks, toc, ::resolveCached)
         }
 
         val finalTitle = if (articles.size == 1) articles.first().title.ifBlank { fallbackTitle } else fallbackTitle
@@ -63,11 +88,10 @@ class WebArticleParser {
         baseUrl: String,
         blocks: MutableList<Block>,
         toc: MutableList<TocEntry>,
-        images: MutableMap<String, ByteArray>,
         imageResolver: suspend (String) -> DownloadedImage?
     ) {
         for (child in parent.children()) {
-            parseBlockElement(child, baseUrl, blocks, toc, images, imageResolver)
+            parseBlockElement(child, baseUrl, blocks, toc, imageResolver)
         }
     }
 
@@ -76,7 +100,6 @@ class WebArticleParser {
         baseUrl: String,
         blocks: MutableList<Block>,
         toc: MutableList<TocEntry>,
-        images: MutableMap<String, ByteArray>,
         imageResolver: suspend (String) -> DownloadedImage?
     ) {
         val tagName = element.tagName().lowercase()
@@ -136,9 +159,9 @@ class WebArticleParser {
                     )
                 }
                 if (hasBlockChildren) {
-                    parseElementChildren(element, baseUrl, blocks, toc, images, imageResolver)
+                    parseElementChildren(element, baseUrl, blocks, toc, imageResolver)
                 } else {
-                    parseLeafBlock(element, baseUrl, blocks, images, imageResolver)
+                    parseLeafBlock(element, baseUrl, blocks, imageResolver)
                 }
             }
 
@@ -147,8 +170,6 @@ class WebArticleParser {
                 if (src.isNotBlank()) {
                     val img = imageResolver(src)
                     if (img != null) {
-                        val imgName = "web_img_${images.size + 1}.${img.format}"
-                        images[imgName] = img.bytes
                         blocks.add(Block.ImageBlock(img.bytes, img.widthPx, img.heightPx, img.format))
                     }
                 }
@@ -156,7 +177,7 @@ class WebArticleParser {
 
             else -> {
                 // 普通块元素（p, span等）
-                parseLeafBlock(element, baseUrl, blocks, images, imageResolver)
+                parseLeafBlock(element, baseUrl, blocks, imageResolver)
             }
         }
     }
@@ -165,7 +186,6 @@ class WebArticleParser {
         element: Element,
         baseUrl: String,
         blocks: MutableList<Block>,
-        images: MutableMap<String, ByteArray>,
         imageResolver: suspend (String) -> DownloadedImage?
     ) {
         val runs = extractTextRuns(element)
@@ -178,8 +198,6 @@ class WebArticleParser {
             if (src.isNotBlank()) {
                 val img = imageResolver(src)
                 if (img != null) {
-                    val imgName = "web_img_${images.size + 1}.${img.format}"
-                    images[imgName] = img.bytes
                     blocks.add(Block.ImageBlock(img.bytes, img.widthPx, img.heightPx, img.format))
                 }
             }
@@ -212,7 +230,16 @@ class WebArticleParser {
             }
         }
         val fallback = img.absUrl("src").ifBlank { img.attr("src") }.trim()
-        return if (fallback.startsWith("//")) "https:$fallback" else fallback
+        val normalized = if (fallback.startsWith("//")) "https:$fallback" else fallback
+        return if (normalized.startsWith("http://", ignoreCase = true) ||
+            normalized.startsWith("https://", ignoreCase = true) ||
+            (normalized.startsWith("data:image/", ignoreCase = true) &&
+                !normalized.startsWith("data:image/svg", ignoreCase = true))
+        ) {
+            normalized
+        } else {
+            ""
+        }
     }
 
     private fun parseTable(tableEl: Element): Block.TableBlock? {

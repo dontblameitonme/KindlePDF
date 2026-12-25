@@ -31,7 +31,9 @@ import com.kindle.converter.web.settings.UaMode
 import com.kindle.converter.web.settings.WebSettings
 import com.kindle.converter.pdf.PresetRepository
 import com.kindle.converter.settings.SettingsBackupManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -42,9 +44,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 class WebClipperViewModel(application: Application) : AndroidViewModel(application) {
@@ -66,6 +71,7 @@ class WebClipperViewModel(application: Application) : AndroidViewModel(applicati
     data class UiState(
         val links: List<LinkItem> = emptyList(),
         val isWorking: Boolean = false,
+        val isExporting: Boolean = false,
         val workingMessage: String = "",
         val bookTitle: String = "",
         val previewArticle: WebArticle? = null,
@@ -116,6 +122,15 @@ class WebClipperViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     private val idGenerator = AtomicLong(0)
+    private var activeExportJob: Job? = null
+
+    /** 取消当前正在进行的 PDF / EPUB 导出任务 */
+    fun cancelActiveExport() {
+        val job = activeExportJob ?: return
+        activeExportJob = null
+        job.cancel()
+        _uiState.update { it.copy(isWorking = false, isExporting = false, workingMessage = "", snackbar = "已取消导出") }
+    }
 
     val articles: List<WebArticle>
         get() = _uiState.value.links.mapNotNull {
@@ -341,40 +356,49 @@ class WebClipperViewModel(application: Application) : AndroidViewModel(applicati
             list.firstOrNull()?.title ?: "网页精选"
         }
         val safeTitle = sanitizeFileName(rawTitle.take(24), "网页精选")
-        viewModelScope.launch {
-            _uiState.update { it.copy(isWorking = true, workingMessage = "正在转换 PDF") }
-            val tempPdf = File(getApplication<Application>().cacheDir, "web_kindle_${System.currentTimeMillis()}.pdf")
-            val res = withContext(Dispatchers.Default) {
-                if (selectedFontId != null && fontManager.getCurrentEntry()?.id != selectedFontId) {
-                    fontManager.selectFont(selectedFontId)
+        val tempPdf = File(getApplication<Application>().cacheDir, "web_kindle_${System.currentTimeMillis()}.pdf")
+        val job = viewModelScope.launch {
+            _uiState.update { it.copy(isWorking = true, isExporting = true, workingMessage = "正在准备导出 PDF…") }
+            try {
+                val res = withContext(Dispatchers.Default) {
+                    if (selectedFontId != null && fontManager.getCurrentEntry()?.id != selectedFontId) {
+                        _uiState.update { it.copy(workingMessage = "正在加载字体…") }
+                        fontManager.selectFont(selectedFontId)
+                    }
+                    exportKindlePdf(params, fontManager, tempPdf) { msg ->
+                        _uiState.update { it.copy(workingMessage = msg) }
+                    }
                 }
-                exportKindlePdf(params, fontManager, tempPdf)
-            }
-            if (res.isSuccess) {
-                val (file, pages) = res.getOrThrow()
-                _uiState.update {
-                    it.copy(
-                        isWorking = false,
-                        workingMessage = "",
-                        pendingExport = PendingWebExport(
-                            tempFile = file,
-                            suggestedName = "$safeTitle.pdf",
-                            isPdf = true,
-                            pageCount = pages
+                if (res.isSuccess) {
+                    val (file, pages) = res.getOrThrow()
+                    _uiState.update {
+                        it.copy(
+                            pendingExport = PendingWebExport(
+                                tempFile = file,
+                                suggestedName = "$safeTitle.pdf",
+                                isPdf = true,
+                                pageCount = pages
+                            )
                         )
-                    )
+                    }
+                } else {
+                    try { tempPdf.delete() } catch (_: Exception) {}
+                    _uiState.update {
+                        it.copy(snackbar = "PDF 生成失败：${res.exceptionOrNull()?.message ?: "未知错误"}")
+                    }
                 }
-            } else {
+            } catch (_: CancellationException) {
                 try { tempPdf.delete() } catch (_: Exception) {}
-                _uiState.update {
-                    it.copy(
-                        isWorking = false,
-                        workingMessage = "",
-                        snackbar = "PDF 生成失败：${res.exceptionOrNull()?.message ?: "未知错误"}"
-                    )
-                }
+            } catch (t: Throwable) {
+                try { tempPdf.delete() } catch (_: Exception) {}
+                val msg = if (t is OutOfMemoryError) "内存不足 (OutOfMemory)" else (t.message ?: t::class.java.simpleName)
+                _uiState.update { it.copy(snackbar = "PDF 生成失败：$msg") }
+            } finally {
+                activeExportJob = null
+                _uiState.update { it.copy(isWorking = false, isExporting = false, workingMessage = "") }
             }
         }
+        activeExportJob = job
     }
 
     /** 先在后台生成 EPUB 临时文件，成功且非空后再触发系统保存弹窗 */
@@ -390,49 +414,49 @@ class WebClipperViewModel(application: Application) : AndroidViewModel(applicati
         }
         val rawTitle = title.ifBlank { list.firstOrNull()?.title ?: "网页精选集" }
         val safeTitle = sanitizeFileName(rawTitle.take(24), "网页精选")
-        viewModelScope.launch {
-            _uiState.update { it.copy(isWorking = true, workingMessage = "正在生成 EPUB") }
-            val tempEpub = File(getApplication<Application>().cacheDir, "web_${System.currentTimeMillis()}.epub")
-            val res = exportEpub(
-                title = rawTitle,
-                outputFile = tempEpub,
-                disableFirstLineIndent = disableFirstLineIndent
-            )
-            if (res.isSuccess) {
-                val file = res.getOrThrow()
-                if (file.exists() && file.length() > 0L) {
-                    _uiState.update {
-                        it.copy(
-                            isWorking = false,
-                            workingMessage = "",
-                            pendingExport = PendingWebExport(
-                                tempFile = file,
-                                suggestedName = "$safeTitle.epub",
-                                isPdf = false
+        val tempEpub = File(getApplication<Application>().cacheDir, "web_${System.currentTimeMillis()}.epub")
+        val job = viewModelScope.launch {
+            _uiState.update { it.copy(isWorking = true, isExporting = true, workingMessage = "正在生成 EPUB…") }
+            try {
+                val res = exportEpub(
+                    title = rawTitle,
+                    outputFile = tempEpub,
+                    disableFirstLineIndent = disableFirstLineIndent
+                )
+                if (res.isSuccess) {
+                    val file = res.getOrThrow()
+                    if (file.exists() && file.length() > 0L) {
+                        _uiState.update {
+                            it.copy(
+                                pendingExport = PendingWebExport(
+                                    tempFile = file,
+                                    suggestedName = "$safeTitle.epub",
+                                    isPdf = false
+                                )
                             )
-                        )
+                        }
+                    } else {
+                        try { file.delete() } catch (_: Exception) {}
+                        _uiState.update { it.copy(snackbar = "EPUB 生成失败：输出文件为空") }
                     }
                 } else {
-                    try { file.delete() } catch (_: Exception) {}
+                    try { tempEpub.delete() } catch (_: Exception) {}
                     _uiState.update {
-                        it.copy(
-                            isWorking = false,
-                            workingMessage = "",
-                            snackbar = "EPUB 生成失败：输出文件为空"
-                        )
+                        it.copy(snackbar = "EPUB 生成失败：${res.exceptionOrNull()?.message ?: "未知错误"}")
                     }
                 }
-            } else {
+            } catch (_: CancellationException) {
                 try { tempEpub.delete() } catch (_: Exception) {}
-                _uiState.update {
-                    it.copy(
-                        isWorking = false,
-                        workingMessage = "",
-                        snackbar = "EPUB 生成失败：${res.exceptionOrNull()?.message ?: "未知错误"}"
-                    )
-                }
+            } catch (t: Throwable) {
+                try { tempEpub.delete() } catch (_: Exception) {}
+                val msg = if (t is OutOfMemoryError) "内存不足 (OutOfMemory)" else (t.message ?: t::class.java.simpleName)
+                _uiState.update { it.copy(snackbar = "EPUB 生成失败：$msg") }
+            } finally {
+                activeExportJob = null
+                _uiState.update { it.copy(isWorking = false, isExporting = false, workingMessage = "") }
             }
         }
+        activeExportJob = job
     }
 
     /** 将已生成的临时导出文件写入用户选择的 SAF Uri；写入失败则清理空文档 */
@@ -491,18 +515,53 @@ class WebClipperViewModel(application: Application) : AndroidViewModel(applicati
     suspend fun exportKindlePdf(
         params: TypesettingParams,
         fontManager: FontManager,
-        outputFile: File
+        outputFile: File,
+        onProgress: (String) -> Unit = {}
     ): Result<Pair<File, Int>> = withContext(Dispatchers.Default) {
         try {
             val list = articles
             if (list.isEmpty()) return@withContext Result.failure(IllegalStateException("没有提取成功的文章"))
             val webSettings = container.settingsRepository.settings.first()
-            val firstUrl = list.first().url
-            val rawDocument = buildDocument { url ->
-                if (webSettings.embedImages) ImageDownloader.download(url, refererHint = firstUrl) else null
+            val ua = container.webFetcher.userAgentFor(webSettings.defaultUa, webSettings.customUserAgent)
+            val parser = WebArticleParser()
+
+            // 1) 并发预下载去重后的图片（硬超时 35s，单图 12s/3MB），超时图片自动跳过不阻塞导出
+            val downloadedImages = ConcurrentHashMap<String, DownloadedImage>()
+            if (webSettings.embedImages) {
+                val imageTargets = parser.collectImageUrls(list)
+                if (imageTargets.isNotEmpty()) {
+                    val total = imageTargets.size
+                    val done = AtomicInteger(0)
+                    onProgress("正在下载图片 (0/$total)…")
+                    val sem = Semaphore(4)
+                    withTimeoutOrNull(35_000L) {
+                        coroutineScope {
+                            for ((imgUrl, articleUrl) in imageTargets) {
+                                launch(Dispatchers.IO) {
+                                    sem.withPermit {
+                                        val img = ImageDownloader.download(
+                                            url = imgUrl,
+                                            refererHint = articleUrl,
+                                            userAgent = ua
+                                        )
+                                        if (img != null) {
+                                            downloadedImages[imgUrl] = img
+                                        }
+                                        val finished = done.incrementAndGet()
+                                        onProgress("正在下载图片 ($finished/$total)…")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
+
+            onProgress("正在解析正文…")
+            val rawDocument = parser.parse(list) { url -> downloadedImages[url] }
             val document = if (params.hideFrontToc) rawDocument.stripFrontMatterToc() else rawDocument
 
+            onProgress("正在加载字体…")
             val fontInfo = fontManager.getCurrentFontInfo()
                 ?: run {
                     fontManager.autoSelect()
@@ -510,6 +569,7 @@ class WebClipperViewModel(application: Application) : AndroidViewModel(applicati
                 }
                 ?: return@withContext Result.failure(IllegalStateException("尚未检测到可用字体，请在文件转换页导入中文字体"))
 
+            onProgress("正在排版分页…")
             val measurer = TextMeasurer(fontInfo.font, fontInfo.boldFont)
             val engine = TypesettingEngine(measurer, LineBreaker(measurer), Paginator())
             val typesetResult = engine.typesetWithDetails(document, params)
@@ -525,6 +585,7 @@ class WebClipperViewModel(application: Application) : AndroidViewModel(applicati
                 bookmarks.add(PdfGenerator.Bookmark(entry.title, entry.level, pageIndex))
             }
 
+            onProgress("正在写入 PDF（${pages.size} 页）…")
             outputFile.parentFile?.mkdirs()
             val generator = PdfGenerator(getApplication(), fontManager)
             val genResult = generator.generateResult(pages, bookmarks, outputFile)
@@ -535,6 +596,9 @@ class WebClipperViewModel(application: Application) : AndroidViewModel(applicati
                 val reason = genResult.exceptionOrNull()?.message ?: "PDF 文件生成失败或为空"
                 Result.failure(Exception(reason))
             }
+        } catch (e: CancellationException) {
+            try { outputFile.delete() } catch (_: Exception) {}
+            throw e
         } catch (t: Throwable) {
             try { outputFile.delete() } catch (_: Exception) {}
             val ex = if (t is OutOfMemoryError) Exception("排版生成 PDF 时内存不足 (OutOfMemory)") else (t as? Exception ?: Exception(t.message))

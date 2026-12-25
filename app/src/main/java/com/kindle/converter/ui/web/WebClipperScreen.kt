@@ -322,8 +322,20 @@ fun WebClipperScreen(
                     Text(
                         text = state.workingMessage.ifBlank { "提取中" },
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
+                    if (state.isExporting) {
+                        TextButton(
+                            onClick = { viewModel.cancelActiveExport() },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.height(24.dp)
+                        ) {
+                            Text("取消", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
                 }
             }
         }
